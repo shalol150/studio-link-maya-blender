@@ -1,0 +1,9 @@
+__pycache__/
+*.py[cod]
+*.blend*
+*.ma
+*.mb
+*.zip
+scales.json
+.DS_Store
+Thumbs.db
