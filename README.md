@@ -8,7 +8,7 @@ Animate a character in Maya, preview it in an existing Blender environment, then
 
 | Component | Tested environment | Included version |
 | --- | --- | --- |
-| [Maya sender](Maya/StudioLink/scripts/studio_link_maya.py) | Autodesk Maya 2024.2 on Windows | 1.3 |
+| [Maya sender](Maya/StudioLink/scripts/studio_link_maya.py) | Autodesk Maya 2024.2 on Windows | 1.4 |
 | [Blender receiver](Blender/studio_link_receiver.py) | Blender 5.3.0 on Windows | 1.3.1 |
 
 Both applications run on the same Windows computer. Studio Link uses local shared memory and supports one Maya sender per Windows session. Keep one Blender receiver connected when baking. The scripts use Python libraries bundled with the host applications.
@@ -26,7 +26,7 @@ The second copy of the receiver in the Maya module is intentional. Maya uses it 
 ## Connect an existing Blender environment
 
 1. Open your environment in Blender. Use **Object Mode**, stop Blender playback and switch to **Material Preview** to see textures.
-2. In Maya, choose **Studio Link → Maya to Blender…**. To stream one character, select its mesh group and enable **Only selected meshes and groups**. Otherwise the sender includes all visible polygon meshes.
+2. In Maya, choose **Studio Link → Maya to Blender…**. To stream one character, select its mesh group and enable **Only selected meshes, surfaces and groups**. Otherwise the sender includes visible polygon meshes and NURBS surfaces.
 3. Choose **Scale** before starting. A value of **1×** preserves physical dimensions. A **10×** multiplier brings a 19 cm character to 1.9 m and scales its motion by the same factor.
 4. Click **Start live link** in Maya, then **Connect to Maya** in Blender. Keep the Maya panel open and scrub the Maya timeline. Disable **Follow Maya frame** if you want to keep Blender's timeline independent.
 
@@ -51,11 +51,17 @@ Maya samples each whole frame in its playback range and returns to the original 
 - To reuse the result in another file, choose **File → Append**, open the saved file and append the entire `Baked | <scene>` collection.
 - **Disconnect without baking** keeps only the last pose. Bake before closing either application or switching Maya scenes.
 
+## NURBS support in Maya sender 1.4
+
+Studio Link converts visible Maya NURBS surfaces into temporary polygon data in memory. It samples the evaluated world-space surface at three uniform intervals per span and sends positions, normals, UVs and the assigned material through the same live and bake paths as polygon meshes. The original rig and construction history stay intact. NURBS control curves are excluded.
+
+Use a single shading group per NURBS surface. For animation, keep the surface topology and mirror direction fixed. Changing the patch layout or trim boundaries may require a resync. If a rig uses multiple materials on one surface, split that surface or supply a polygon proxy for the transfer.
+
 ## Transfer details
 
 | Data | Behavior |
 | --- | --- |
-| Geometry | Fixed-topology polygon meshes, skin and blend-shape deformation, world-space motion, instances, active UV set, hard edges and per-face materials |
+| Geometry | Fixed-topology polygon meshes, tessellated NURBS surfaces, skin and blend-shape deformation, world-space motion, instances, active UV set, hard edges and per-face materials |
 | Shading | Animated face-corner normals during live preview, approximate Lambert and common Standard Surface inputs, local texture refresh |
 | Maps | Base color, roughness, metalness, normal or bump, opacity and emission, including packed channels |
 | Offline bake | Geometry animation only. Material values and custom normals come from the final live pose. Blender evaluates shading on the deformed mesh. |

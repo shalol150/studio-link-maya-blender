@@ -33,12 +33,16 @@ class Sampler:
         sel=old.MSelectionList();sel.add(path)
         self.dag=old.MDagPath();sel.getDagPath(0,self.dag)
         self.count,self.faces=count,faces
+        self.allocate()
+
+    def allocate(self):
+        count=self.count
         self.points=old.MFloatPointArray()
         self.util=old.MScriptUtil()
         self.util.createFromList([0.]*(count*4),count*4)
         self.ptr=self.util.asFloat4Ptr()
 
-    def normals(self,fn):
+    def normals(self,fn,space=old.MSpace.kWorld):
         # getNormals returns indexed world-space shading normals, including
         # locked face-corner normals deformed by skinning. Storage belongs to us.
         if not hasattr(self,'normal_array'):
@@ -46,7 +50,7 @@ class Sampler:
             self.normal_util=old.MScriptUtil()
             self.normal_util.createFromList([0.]*(self.normal_count*3),self.normal_count*3)
             self.normal_ptr=self.normal_util.asFloat3Ptr()
-        fn.getNormals(self.normal_array,old.MSpace.kWorld)
+        fn.getNormals(self.normal_array,space)
         if self.normal_array.length()!=self.normal_count:
             raise RuntimeError('Normal layout changed. Resync objects and UVs.')
         self.normal_array.get(self.normal_ptr)
@@ -63,6 +67,104 @@ class Sampler:
 
     def positions(self):
         return self.vertices(),self.normals(old.MFnMesh(self.dag))
+
+
+class SurfaceSampler(Sampler):
+    """Evaluate a NURBS shape as mesh data without creating any scene nodes."""
+    def __init__(self,path):
+        self.path=path
+        sel=old.MSelectionList();sel.add(path)
+        self.dag=old.MDagPath();sel.getDagPath(0,self.dag)
+        self.mirrored=self.dag.inclusiveMatrix().det4x4()<0
+        self.params=p=old.MTesselationParams()
+        p.setFormatType(p.kGeneralFormat)
+        p.setOutputType(p.kQuads)
+        # Equal parameter steps per span avoid camera- or size-dependent detail.
+        p.setUIsoparmType(p.kSpanEquiSpaced);p.setVIsoparmType(p.kSpanEquiSpaced)
+        p.setUNumber(3);p.setVNumber(3)
+        src=old.MFnNurbsSurface(self.dag)
+        if src.numSpansInU()*src.numSpansInV()>100000:
+            raise ValueError('NURBS surface too dense for live preview: '+path)
+        shaders=old.MObjectArray();patches=old.MIntArray()
+        src.getConnectedShaders(self.dag.instanceNumber(),shaders,patches)
+        mats=[old.MFnDependencyNode(shaders[i]).name() for i in range(shaders.length())]
+        if len(mats)>1:
+            raise ValueError('Use one material per NURBS surface: '+path)
+        owner,fn=self.evaluate()
+        self.count=fn.numVertices();self.faces=fn.numPolygons();self.normal_count=fn.numNormals()
+        if not self.count or not self.faces or not self.normal_count:
+            raise ValueError('Empty NURBS tessellation: '+path)
+        self.allocate()
+        self.counts=old.MIntArray();self.indices=old.MIntArray()
+        self.nc=old.MIntArray();self.nids=old.MIntArray()
+        self.max_corners=fn.numFaceVertices()
+        self.scratch=old.MScriptUtil()
+        self.scratch.createFromList([0]*(fn.numFaceVertices()+1),fn.numFaceVertices()+1)
+        self.iptr=self.scratch.asIntPtr()
+        self.layout=self.read_layout(fn)
+        counts=list(self.counts)
+        ids=list(self.indices);normal_ids=list(self.nids)
+        uv=[]
+        if fn.numUVs():
+            u=old.MFloatArray();v=old.MFloatArray();fn.getUVs(u,v)
+            sizes=old.MIntArray();indices=old.MIntArray()
+            fn.getAssignedUVs(sizes,indices)
+            if indices.length()==len(ids):
+                uv=[(u[i],v[i]) for i in indices]
+        # Reflections change the winding of transformed surface data. Keep
+        # positions, normal indices and UV corners in the same face order.
+        if self.mirrored:
+            offset=0
+            for size in counts:
+                end=offset+size
+                for items in (ids,normal_ids,uv):
+                    if items:items[offset:end]=items[offset:end][::-1]
+                offset=end
+        self.description=dict(name=path.split('|')[-2].split(':')[-1],source=path,n=self.count,
+            counts=counts,faces=ids,uv=[x for pair in uv for x in pair],mats=mats,sharp=[],
+            slots=[0]*self.faces if mats else [],normalCount=self.normal_count,normalIds=normal_ids)
+
+    def evaluate(self):
+        if not self.dag.isValid():raise RuntimeError('Surface removed. Resync objects and UVs.')
+        if (self.dag.inclusiveMatrix().det4x4()<0)!=self.mirrored:
+            raise RuntimeError('NURBS reflection changed. Resync objects and UVs.')
+        plug=old.MFnDependencyNode(self.dag.node()).findPlug('worldSpace',False)
+        handle=plug.elementByLogicalIndex(self.dag.instanceNumber()).asMDataHandle()
+        world=old.MFnNurbsSurface(handle.asNurbsSurfaceTransformed())
+        # A non-null data owner keeps the temporary result out of the DAG.
+        owner=old.MFnMeshData().create()
+        return owner,old.MFnMesh(world.tesselate(self.params,owner))
+
+    def read_layout(self,fn):
+        fn.getVertices(self.counts,self.indices)
+        fn.getNormalIds(self.nc,self.nids)
+        corners=self.indices.length()
+        if (not corners or self.counts.length()!=self.faces or self.nids.length()!=corners
+                or corners>self.max_corners):
+            raise RuntimeError('Invalid NURBS corner layout: '+self.path)
+        def packed(items):
+            items.get(self.iptr)
+            return ctypes.string_at(int(self.iptr),items.length()*4)
+        return packed(self.counts),packed(self.indices),packed(self.nids)
+
+    def sample(self,include_normals):
+        owner,fn=self.evaluate()
+        if (fn.numVertices()!=self.count or fn.numPolygons()!=self.faces
+                or fn.numNormals()!=self.normal_count or self.read_layout(fn)!=self.layout):
+            raise RuntimeError('Animated NURBS topology changed. Resync objects and UVs: '+self.path)
+        fn.getPoints(self.points,old.MSpace.kObject)
+        if self.points.length()!=self.count:raise RuntimeError('Invalid surface coordinates')
+        self.points.get(self.ptr)
+        pos=ctypes.string_at(int(self.ptr),16*self.count)
+        if not include_normals:return pos
+        normals=self.normals(fn,old.MSpace.kObject)
+        if self.mirrored:
+            from array import array
+            normals=array('f',(-x for x in memoryview(normals).cast('f'))).tobytes()
+        return pos,normals
+
+    def vertices(self):return self.sample(False)
+    def positions(self):return self.sample(True)
 
 def attribute(node,attr,fallback):
     plug=node+'.'+attr
@@ -166,7 +268,8 @@ def collect(selected):
     if selected and not nodes: raise ValueError('Select character geometry or its root group.')
     args=[nodes] if selected else []
     paths=sorted(set(mc.ls(*args,dag=True,allPaths=True,type='mesh',l=True,ni=True,v=True) or []))
-    if not paths:raise ValueError('Choose a visible polygon mesh or a group containing meshes.')
+    surfaces_to_sample=sorted(set(mc.ls(*args,dag=True,allPaths=True,type='nurbsSurface',l=True,ni=True,v=True) or []))
+    if not paths and not surfaces_to_sample:raise ValueError('Choose visible meshes, NURBS surfaces or their group.')
     data=dict(meshes=[],materials={},up=mc.upAxis(q=True,axis=True),
               fps=om.MTime(1,om.MTime.kSeconds).asUnits(om.MTime.uiUnit()),
               playback=[mc.playbackOptions(q=True,min=True),mc.playbackOptions(q=True,max=True)],
@@ -204,7 +307,13 @@ def collect(selected):
             raise ValueError('Invalid normal layout: '+path)
         data['meshes'][-1].update(normalCount=sampler.normal_count,normalIds=list(normal_ids))
         fns.append(sampler)
-    if not fns:raise ValueError('No non-empty meshes.')
+    for path in surfaces_to_sample:
+        sampler=SurfaceSampler(path)
+        desc=sampler.description
+        for name in desc['mats']:
+            if name not in data['materials']:data['materials'][name]=surfaces(name)
+        data['meshes'].append(desc);fns.append(sampler)
+    if not fns:raise ValueError('No non-empty meshes or surfaces.')
 
     return data,fns
 
@@ -384,7 +493,7 @@ def show(autostart=False):
     class LiveDialog(QtWidgets.QDialog):
         def __init__(self):
             super().__init__(wrapInstance(int(MQtUtil.mainWindow()),QtWidgets.QWidget))
-            self.setWindowTitle('Studio Link 1.3  |  Maya to Blender')
+            self.setWindowTitle('Studio Link 1.4  |  Maya to Blender')
             self.setAttribute(QtCore.Qt.WA_DeleteOnClose)
             self.setMinimumWidth(348)
             self.stream=None;self.callbacks=[];self.busy=False
@@ -393,8 +502,8 @@ def show(autostart=False):
             self.timer.setTimerType(QtCore.Qt.PreciseTimer)
             self.timer.timeout.connect(self.tick)
             layout=QtWidgets.QVBoxLayout(self);layout.setContentsMargins(18,16,18,16);layout.setSpacing(12)
-            layout.addWidget(QtWidgets.QLabel('<b>Studio Link</b>   /   Geometry + textures'))
-            self.scope=QtWidgets.QCheckBox('Only selected meshes and groups')
+            layout.addWidget(QtWidgets.QLabel('<b>Studio Link</b>   /   Meshes + NURBS + textures'))
+            self.scope=QtWidgets.QCheckBox('Only selected meshes, surfaces and groups')
             layout.addWidget(self.scope)
             self.scale=QtWidgets.QDoubleSpinBox()
             self.scale.setDecimals(3);self.scale.setRange(.001,1000.)
